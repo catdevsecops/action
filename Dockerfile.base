@@ -1,6 +1,11 @@
 ARG BASE_IMAGE=ghcr.io/actions/actions-runner:2.338.2
 FROM ${BASE_IMAGE}
 
+# The base image ships with the non-root `runner` user. Build everything as root so the
+# install steps write to /usr/local, /opt and /etc without sudo, then restore `runner`
+# at the end so the image runs unprivileged at runtime.
+USER root
+
 # The base workflows pass the build date as OS_REFRESH. A new value makes BuildKit run
 # this layer, and every layer after it, again.
 ARG OS_REFRESH=
@@ -28,7 +33,7 @@ RUN echo "OS_REFRESH: ${OS_REFRESH}" && \
 	python3-requests \
 	python3-yaml \
 	unzip \
-	&& sudo rm -rf /var/lib/apt/lists/*
+	&& rm -rf /var/lib/apt/lists/*
 
 # `git lfs install --system` writes the git-lfs filter entries to /etc/gitconfig.
 # `aws help` renders through /usr/bin/groff, which groff-base provides.
@@ -41,11 +46,18 @@ RUN ARCH=$(dpkg --print-architecture) && \
     git lfs install --system && \
     rm -rf /tmp/git-lfs
 
+# Build runs as root, runtime runs as `runner`, so tenv's default `$HOME/.tenv` would
+# resolve to two different directories and the versions installed below would be invisible
+# at runtime. Pin TENV_ROOT to a shared, world-writable path both users share, and set the
+# sticky bit so `runner` can still install extra versions on demand.
+ENV TENV_ROOT=/opt/tenv
+RUN mkdir -p "${TENV_ROOT}" && chmod 1777 "${TENV_ROOT}"
+
 ARG TENV_LATEST_VERSION=v4.15.1
 RUN echo "TENV_LATEST_VERSION: ${TENV_LATEST_VERSION}" && \
     ARCH=$(dpkg --print-architecture) && \
     curl -O -L "https://github.com/tofuutils/tenv/releases/download/${TENV_LATEST_VERSION}/tenv_${TENV_LATEST_VERSION}_${ARCH}.deb" && \
-    sudo dpkg -i "tenv_${TENV_LATEST_VERSION}_${ARCH}.deb" && \
+    dpkg -i "tenv_${TENV_LATEST_VERSION}_${ARCH}.deb" && \
     rm -f "tenv_${TENV_LATEST_VERSION}_${ARCH}.deb"
 
 ARG TOFU_VERSIONS=1.12.12
@@ -71,7 +83,7 @@ ENV INFRACOST_VERSION=v0.10.47
 RUN ARCH=$(uname -m | sed 's/x86_64/amd64/g' | sed 's/aarch64/arm64/g') && \
     curl -fsSL -o /tmp/infracost-linux-${ARCH}.tar.gz "https://github.com/infracost/infracost/releases/download/${INFRACOST_VERSION}/infracost-linux-${ARCH}.tar.gz" && \
     tar -C /tmp -xzf /tmp/infracost-linux-${ARCH}.tar.gz && \
-    sudo mv /tmp/infracost-linux-${ARCH} /usr/local/bin/infracost && \
+    mv /tmp/infracost-linux-${ARCH} /usr/local/bin/infracost && \
     rm -f /tmp/infracost-linux-${ARCH}.tar.gz
 
 ENV CONFTEST_VERSION=0.71.1
@@ -105,7 +117,7 @@ RUN echo "AWSCLI_VERSION: ${AWSCLI_VERSION}" && \
     mkdir /tmp/awscli && \
     curl -fsSL -o /tmp/awscli/awscli.zip "https://awscli.amazonaws.com/awscli-exe-linux-${ARCH}.zip" && \
     unzip -q /tmp/awscli/awscli.zip -d /tmp/awscli/ && \
-    sudo /tmp/awscli/aws/install > /dev/null && \
+    /tmp/awscli/aws/install > /dev/null && \
     rm -rf /tmp/awscli
 
 ENV CHECKOV_VERSION=3.3.16
@@ -141,12 +153,12 @@ COPY gcloud-cli-setup.sh /gcloud-cli-setup.sh
 COPY azure-cli-setup.sh /azure-cli-setup.sh
 COPY kubectl-cli-setup.sh /kubectl-cli-setup.sh
 
-RUN sudo mkdir /usr/local/share/keys
+RUN mkdir /usr/local/share/keys
 
-RUN sudo curl --output /usr/local/share/keys/hashicorp-pgp-key.txt https://www.hashicorp.com/.well-known/pgp-key.txt
+RUN curl --output /usr/local/share/keys/hashicorp-pgp-key.txt https://www.hashicorp.com/.well-known/pgp-key.txt
 ENV TFENV_HASHICORP_PGP_KEY=/usr/local/share/keys/hashicorp-pgp-key.txt
 
-RUN sudo curl --output /usr/local/share/keys/opentofu.asc https://get.opentofu.org/opentofu.asc
+RUN curl --output /usr/local/share/keys/opentofu.asc https://get.opentofu.org/opentofu.asc
 ENV TOFUENV_OPENTOFU_PGP_KEY=/usr/local/share/keys/opentofu.asc
 
 # HashiCorp's signatures for old releases of Terraform have expired so we can only do hash checks
@@ -155,7 +167,11 @@ ENV TENV_VALIDATION=sha
 ARG ADDITIONAL_PKGS_TO_INSTALL
 # Install additional OS packages dynamically based on ADDITIONAL_PKGS_TO_INSTALL. versions should be comma separated.
 RUN if [ -n "${ADDITIONAL_PKGS_TO_INSTALL}" ]; then \
-    sudo apt-get update && \
-    DEBIAN_FRONTEND=noninteractive sudo apt-get install -y --no-install-recommends $(echo "${ADDITIONAL_PKGS_TO_INSTALL}" | tr ',' ' ') && \
-    sudo rm -rf /var/lib/apt/lists/*; \
+    apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $(echo "${ADDITIONAL_PKGS_TO_INSTALL}" | tr ',' ' ') && \
+    rm -rf /var/lib/apt/lists/*; \
     fi
+
+# Everything above is installed as root. Restore the base image's unprivileged user so the
+# container runs as `runner` at runtime.
+USER runner
